@@ -12,7 +12,7 @@ from .config import (
 )
 from .capture import CameraWorker
 from .config import Config, load_config
-from .fcm import FcmSender, NtfySender, with_retries
+from .fcm import FcmSender, Notice, NtfySender, with_retries
 from .paths import socket_path
 from .person import model_available
 from .server import SocketServer
@@ -120,10 +120,12 @@ class Daemon:
         out = []
         if self.cfg.fcm.enabled:
             sender = FcmSender(self.cfg.fcm)
-            out.append(lambda name, body: with_retries(lambda: sender.send(body)))
+            out.append(lambda notice, sender=sender: with_retries(lambda: sender.send(notice)))
         if self.cfg.ntfy.enabled:
             ntfy = NtfySender(self.cfg.ntfy.url)
-            out.append(lambda name, body: with_retries(lambda: ntfy.send(body, self.cfg.fcm.title)))
+            title = self.cfg.fcm.title
+            out.append(lambda notice, ntfy=ntfy, title=title: with_retries(
+                lambda: ntfy.send(notice.body, title)))
         if not out:
             log.warning("nenhum canal de notificação configurado")
         return out
@@ -367,8 +369,9 @@ class Daemon:
     def cmd_test_notification(self):
         if not self._notifier_list:
             raise RuntimeError("nenhum canal de notificação configurado")
+        notice = Notice(body="Teste do kTsentinel Guard", kind="test", camera_name="teste")
         for n in self._notifier_list:
-            n("teste", "Teste do kTsentinel Guard")
+            n(notice)
         return {"sent": len(self._notifier_list)}
 
     def cmd_reload_config(self):

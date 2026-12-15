@@ -22,7 +22,7 @@ class Camera:
     include_zones: list = field(default_factory=list)  # se houver, só estas áreas contam
     # [{"name","line":[[x,y],[x,y]],"direction":"both|ab|ba"}]; "ab" = da esquerda para a direita de a→b
     tripwires: list = field(default_factory=list)
-    loiter_seconds: float | None = None     # pessoa permanecendo na cena (ou em loiter_zone) por este tempo
+    loiter_seconds: float | None = None     # pessoa parada na cena (ou em loiter_zone) por este tempo
     loiter_zone: list = field(default_factory=list)
     behavior_only: bool | None = None       # None = usa rules.behavior_only; False = avisa pessoa na zona de scan
 

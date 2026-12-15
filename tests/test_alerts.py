@@ -14,7 +14,7 @@ def make(tmp_path, **kw):
     t = [0.0]
     sent = []
     rules = Rules(**{"cooldown_seconds": 60, "min_event_seconds": 2, "event_gap_seconds": 5, **kw})
-    am = AlertManager(tmp_path, rules, [lambda n, b: sent.append(b)], clock=lambda: t[0],
+    am = AlertManager(tmp_path, rules, [lambda notice: sent.append(notice.body)], clock=lambda: t[0],
                       now=lambda: datetime(2026, 10, 13, 9, 0, 0).astimezone() + timedelta(seconds=t[0]))
     return am, t, sent
 
@@ -98,7 +98,7 @@ def _run_event(am, t, person_at=None, seconds=6):
 def test_require_person_blocks_motion_only(tmp_path):
     sent = []
     t = [0.0]
-    am = AlertManager(tmp_path, Rules(require_person=True), [lambda n, b: sent.append(b)], clock=lambda: t[0])
+    am = AlertManager(tmp_path, Rules(require_person=True), [lambda notice: sent.append(notice.body)], clock=lambda: t[0])
     _run_event(am, t)
     assert not sent and am.list_events() == []
 
@@ -108,7 +108,7 @@ def test_require_person_notifies_when_person_seen_late(tmp_path):
     sent = []
     t = [0.0]
     am = AlertManager(tmp_path, Rules(require_person=True, min_event_seconds=1),
-                      [lambda n, b: sent.append(b)], clock=lambda: t[0])
+                      [lambda notice: sent.append(notice.body)], clock=lambda: t[0])
     _run_event(am, t, person_at=2)
     time.sleep(0.3)
     assert len(sent) == 1 and sent[0].startswith("Pessoa detectada")
@@ -146,6 +146,16 @@ def test_behavior_only_registra_movimento_com_pessoa(tmp_path):
     assert am.list_events(only_notified=True) == []
 
 
+def test_presence_camera_notifies_as_soon_as_person_is_confirmed(tmp_path):
+    from sentinel_guard.camera import Camera
+    am, t, sent = make(tmp_path, behavior_only=True)
+    varanda = Camera(id=2, name="Varanda", rtsp_url="rtsp://h/x", behavior_only=False)
+    t[0] = 0
+    am.motion(varanda, FRAME, 3.0, (0.1, 0.1, 0.2, 0.2), True)
+    wait_threads()
+    assert sent and sent[0].startswith("Pessoa detectada")
+
+
 def test_camera_behavior_only_override(tmp_path):
     """Varanda (behavior_only=False) avisa pessoa; Camera 1 (True) só registra."""
     from sentinel_guard.camera import Camera
@@ -162,7 +172,11 @@ def test_camera_behavior_only_override(tmp_path):
 
 def test_behavior_only_ainda_notifica_loiter(tmp_path):
     am, t, sent = make(tmp_path, behavior_only=True)
+    notices = []
+    am.notifiers.append(notices.append)
     am.rule_event(CAM, FRAME, (0.1, 0.1, 0.2, 0.2), "loiter", "Pessoa parada")
     wait_threads()
     assert len(sent) == 1
+    assert notices[0].kind == "loiter" and notices[0].source == "guard"
+    assert notices[0].camera_id == CAM.id and notices[0].event_id == am.list_events()[0]["id"]
     assert len(am.list_events(only_notified=True)) == 1

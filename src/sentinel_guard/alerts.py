@@ -8,6 +8,7 @@ from pathlib import Path
 import cv2
 
 from .config import Rules
+from .fcm import Notice
 
 log = logging.getLogger("sentinel_guard.alerts")
 
@@ -40,7 +41,7 @@ class AlertManager:
         self.data_dir = Path(data_dir)
         (self.data_dir / "snapshots").mkdir(parents=True, exist_ok=True)
         self.rules = rules
-        self.notifiers = notifiers  # callables (camera_name, body) -> None
+        self.notifiers = notifiers  # callables (Notice) -> None
         self._clock = clock
         self._now = now or (lambda: datetime.now().astimezone())
         self._open: dict[int, dict] = {}
@@ -87,9 +88,12 @@ class AlertManager:
             elif area_pct > ev["peak"] and not ev["person"]:
                 ev.update(peak=area_pct, peak_frame=frame, peak_bbox=bbox)
             ev["peak"] = max(ev["peak"], area_pct)
-            if (not ev["decided"] and now - ev["start"] >= self.rules.min_event_seconds
-                    and not camera.uses_behavior_only(self.rules.behavior_only)
-                    and (ev["person"] or not self.rules.require_person)):
+            # Presença (varanda) avisa no frame em que a pessoa confirma.
+            # Movimento sem pessoa continua esperando min_event_seconds.
+            presence = not camera.uses_behavior_only(self.rules.behavior_only)
+            person_ready = ev["person"] or not self.rules.require_person
+            long_enough = now - ev["start"] >= self.rules.min_event_seconds
+            if not ev["decided"] and presence and person_ready and (ev["person"] or long_enough):
                 ev["decided"] = True
                 self._decide(ev, now)
 
@@ -191,21 +195,24 @@ class AlertManager:
         self._last_notified[key] = now
         self._sent_times.append(now)
         what = ev.get("label") or ("Pessoa detectada" if ev["person"] else "Movimento detectado")
-        body = f"{what}: {cam.name} às {ev['start_ts']:%H:%M:%S}"
-        threading.Thread(target=self._notify, args=(ev["id"], cam.name, body), daemon=True).start()
+        kind = ev.get("kind") or ("presence" if ev["person"] else "motion")
+        notice = Notice(
+            body=f"{what}: {cam.name} às {ev['start_ts']:%H:%M:%S}",
+            kind=kind, camera_id=cam.id, camera_name=cam.name, event_id=ev["id"])
+        threading.Thread(target=self._notify, args=(notice,), daemon=True).start()
 
-    def _notify(self, event_id: int, name: str, body: str) -> None:
+    def _notify(self, notice: Notice) -> None:
         errors, ok = [], 0
         for n in self.notifiers:
             try:
-                n(name, body)
+                n(notice)
                 ok += 1
             except Exception as e:
                 log.error("notificação falhou: %s", e)
                 errors.append(str(e)[:200])
         with self._lock:
             self._db.execute("UPDATE events SET notified=?, error=? WHERE id=?",
-                             (1 if ok else 0, "; ".join(errors) or None, event_id))
+                             (1 if ok else 0, "; ".join(errors) or None, notice.event_id))
             self._db.commit()
 
     # --- consulta ---

@@ -11,7 +11,7 @@ import cv2
 from .camera import Camera, redact_url
 from .config import DetectionConfig
 from .detector import MotionDetector
-from .person import load_person_detector
+from .person import PRESENCE_CONFIDENCE, load_person_detector, presence_person
 from .tracker import Tracker, crossing, point_in_polygon
 
 log = logging.getLogger("sentinel_guard.capture")
@@ -108,9 +108,11 @@ class CameraWorker(threading.Thread):
                     t.wires_fired.add(i)
                     self.alerts.rule_event(cam, frame, t.box, "tripwire", f"Pessoa cruzou {w['name']}")
             in_zone = not cam.loiter_zone or point_in_polygon(t.foot, cam.loiter_zone)
-            if cam.loiter_seconds and in_zone and not t.loiter_fired and now - t.first_seen >= cam.loiter_seconds:
+            if (cam.loiter_seconds and in_zone and not t.loiter_fired
+                    and t.still_seconds(now) >= cam.loiter_seconds):
                 t.loiter_fired = True
-                self.alerts.rule_event(cam, frame, t.box, "loiter", "Pessoa parada/rondando")
+                secs = int(cam.loiter_seconds)
+                self.alerts.rule_event(cam, frame, t.box, "loiter", f"Pessoa parada há {secs}s")
 
     def run(self) -> None:
         backoff = 1.0
@@ -193,7 +195,10 @@ class CameraWorker(threading.Thread):
             # DNN só com movimento (e uns segundos depois, para o pé cruzar o tripwire).
             if person_ok and self.camera.analytics:
                 if moved:
-                    motion_until = now + 12.0
+                    tail = 12.0
+                    if self.camera.loiter_seconds:
+                        tail = max(tail, float(self.camera.loiter_seconds) + 8.0)
+                    motion_until = now + tail
                 if now <= motion_until and now - last_analytics >= 0.5:
                     last_analytics = now
                     self._analyze(frame, now, tracker)
@@ -204,7 +209,11 @@ class CameraWorker(threading.Thread):
                 bbox, person = det.last_bbox, False
                 if person_ok and now - last_person_check >= self.det_cfg.person_check_seconds:
                     last_person_check = now
-                    box = self._person.detect(frame)
+                    # Varanda (behavior_only falso): só pessoa. Gato, pássaro e sombra não contam.
+                    strict = self.camera.behavior_only is False
+                    box = self._person.detect(frame, PRESENCE_CONFIDENCE if strict else None)
+                    if box is not None and strict and not presence_person(box, det.last_bbox):
+                        box = None
                     hits = hits + 1 if box is not None else 0
                     if box is not None and hits >= self.det_cfg.person_min_hits:
                         bbox, person = box, True

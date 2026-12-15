@@ -7,8 +7,80 @@ import numpy as np
 
 log = logging.getLogger("sentinel_guard.person")
 
-PERSON_CLASS = 15  # VOC: 15 = person (gatos, cães, carros etc. são outras classes)
+PERSON_CLASS = 15  # VOC: 15 = person
+# Ônibus, carro, moto e trem. Bicicleta fica de fora: pode ser uma pessoa em cima.
+VEHICLE_CLASSES = frozenset({6, 7, 14, 19})
+# Pássaro, gato e cachorro. Na varanda isso não é presença.
+ANIMAL_CLASSES = frozenset({3, 8, 12})
 MODEL_FILES = ("deploy.prototxt", "mobilenet_iter_73000.caffemodel")
+# Pessoa em pé é mais alta do que larga. Carro passando é o contrário.
+MIN_PERSON_ASPECT = 1.2
+MIN_PERSON_HEIGHT = 0.05
+# Na varanda a pessoa ocupa um pedaço claro do quadro. Pássaro e sombra ficam menores.
+PRESENCE_MIN_HEIGHT = 0.16
+PRESENCE_CONFIDENCE = 0.6
+
+
+def _iou(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0:
+        return 0.0
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def person_boxes(detections, confidence: float) -> list:
+    """Filtra detecções VOC (classe, score, x1, y1, x2, y2) e devolve caixas de pessoa.
+
+    O MobileNet-SSD marca carro como pessoa com frequência. Uma caixa larga, ou
+    uma pessoa em cima de um veículo com score parecido, não conta.
+    """
+    persons, vehicles, animals = [], [], []
+    vehicle_floor = confidence * 0.7
+    animal_floor = confidence * 0.45
+    for cls, score, x1, y1, x2, y2 in detections:
+        w, h = x2 - x1, y2 - y1
+        if w <= 0 or h <= 0:
+            continue
+        box = (x1, y1, w, h)
+        if cls in VEHICLE_CLASSES and score >= vehicle_floor:
+            vehicles.append((score, box))
+        elif cls in ANIMAL_CLASSES and score >= animal_floor:
+            animals.append((score, box))
+        elif cls == PERSON_CLASS and score >= confidence:
+            persons.append((score, box))
+    kept = []
+    for score, box in persons:
+        _, _, w, h = box
+        if h < MIN_PERSON_HEIGHT or h < w * MIN_PERSON_ASPECT:
+            continue
+        if any(vscore >= score and _iou(box, vbox) >= 0.2 for vscore, vbox in vehicles):
+            continue
+        if any(ascore >= score * 0.55 and _iou(box, abox) >= 0.15 for ascore, abox in animals):
+            continue
+        kept.append((score, box))
+    kept.sort(key=lambda item: item[0], reverse=True)
+    return [box for _, box in kept]
+
+
+def presence_person(box, motion_box) -> bool:
+    """Presença na varanda: pessoa grande, em pé, em cima do movimento.
+
+    Sombra e pássaro geram caixa pequena ou fora do bloco que se mexeu.
+    """
+    x, y, w, h = box
+    if h < PRESENCE_MIN_HEIGHT or h < w * MIN_PERSON_ASPECT:
+        return False
+    if motion_box is None:
+        return True
+    cx, cy = x + w / 2, y + h / 2
+    mx, my, mw, mh = motion_box
+    inside = mx <= cx <= mx + mw and my <= cy <= my + mh
+    return inside or _iou(box, motion_box) >= 0.1
 
 
 def model_available(model_dir: Path) -> bool:
@@ -32,27 +104,20 @@ class PersonDetector:
         self.confidence = confidence
         self._net = cv2.dnn.readNetFromCaffe(str(d / MODEL_FILES[0]), str(d / MODEL_FILES[1]))
 
+    def _detections(self, frame: np.ndarray):
+        blob = cv2.dnn.blobFromImage(cv2.resize(frame, (300, 300)), 0.007843, (300, 300), 127.5)
+        self._net.setInput(blob)
+        found = []
+        for det in self._net.forward()[0, 0]:
+            x1, y1, x2, y2 = (float(np.clip(v, 0, 1)) for v in det[3:7])
+            found.append((int(det[1]), float(det[2]), x1, y1, x2, y2))
+        return found
+
     def detect_all(self, frame: np.ndarray) -> list:
         """Todas as pessoas acima da confiança, como (x, y, w, h) normalizados."""
-        blob = cv2.dnn.blobFromImage(cv2.resize(frame, (300, 300)), 0.007843, (300, 300), 127.5)
-        self._net.setInput(blob)
-        boxes = []
-        for det in self._net.forward()[0, 0]:
-            if int(det[1]) == PERSON_CLASS and det[2] >= self.confidence:
-                x1, y1, x2, y2 = (float(np.clip(v, 0, 1)) for v in det[3:7])
-                boxes.append((x1, y1, x2 - x1, y2 - y1))
-        return boxes
+        return person_boxes(self._detections(frame), self.confidence)
 
-    def detect(self, frame: np.ndarray):
+    def detect(self, frame: np.ndarray, confidence: float | None = None):
         """Devolve (x, y, w, h) normalizado da pessoa mais confiável, ou None."""
-        blob = cv2.dnn.blobFromImage(cv2.resize(frame, (300, 300)), 0.007843, (300, 300), 127.5)
-        self._net.setInput(blob)
-        out = self._net.forward()[0, 0]
-        best = None
-        for det in out:
-            if int(det[1]) == PERSON_CLASS and det[2] >= self.confidence and (best is None or det[2] > best[2]):
-                best = det
-        if best is None:
-            return None
-        x1, y1, x2, y2 = (float(np.clip(v, 0, 1)) for v in best[3:7])
-        return (x1, y1, x2 - x1, y2 - y1)
+        boxes = person_boxes(self._detections(frame), self.confidence if confidence is None else confidence)
+        return boxes[0] if boxes else None

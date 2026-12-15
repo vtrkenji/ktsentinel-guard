@@ -29,6 +29,20 @@ def test_tracker_follows_and_creates():
     assert tr.tracks == []
 
 
+def test_standing_person_reaches_five_seconds_and_a_walker_does_not():
+    tr = Tracker()
+    still = tr.update([(0.40, 0.20, 0.10, 0.50)], 0.0)[0]
+    for i in range(1, 12):
+        jitter = 0.01 if i % 2 else 0.0
+        still = tr.update([(0.40 + jitter, 0.20, 0.10, 0.50)], i * 0.5)[0]
+    assert still.still_seconds(5.5) >= 5
+
+    walking = tr.update([(0.40, 0.20, 0.10, 0.50)], 20.0)[0]
+    for i, x in enumerate((0.55, 0.70, 0.85), start=1):
+        walking = tr.update([(x, 0.20, 0.10, 0.50)], 20.0 + i)[0]
+    assert walking.still_seconds(23.0) < 5
+
+
 def test_polygon():
     sq = [[0, 0], [1, 0], [1, 1], [0, 1]]
     assert point_in_polygon((0.5, 0.5), sq) and not point_in_polygon((1.5, 0.5), sq)
@@ -36,7 +50,7 @@ def test_polygon():
 
 def test_rule_event_notifies_with_own_cooldown(tmp_path):
     sent = []
-    am = AlertManager(tmp_path, Rules(), [lambda n, b: sent.append(b)])
+    am = AlertManager(tmp_path, Rules(), [lambda notice: sent.append(notice.body)])
     cam = Camera(id=1, name="Portão", rtsp_url="rtsp://h/x")
     frame = np.zeros((48, 64, 3), np.uint8)
     am.rule_event(cam, frame, (0.1, 0.1, 0.2, 0.5), "tripwire", "Pessoa cruzou linha")

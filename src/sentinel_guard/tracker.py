@@ -28,6 +28,10 @@ def point_in_polygon(pt, poly) -> bool:
     return inside
 
 
+# Pé pode tremer na caixa do detector. Andar na frente da casa passa disso.
+STILL_RADIUS = 0.10
+
+
 @dataclass
 class Track:
     id: int
@@ -39,6 +43,27 @@ class Track:
     hits: int = 1
     loiter_fired: bool = False
     wires_fired: set = field(default_factory=set)
+    feet: list = field(default_factory=list)
+
+    def note_foot(self, now: float) -> None:
+        self.feet.append((now, self.foot[0], self.foot[1]))
+        cutoff = now - 120.0
+        if self.feet and self.feet[0][0] < cutoff:
+            self.feet = [p for p in self.feet if p[0] >= cutoff]
+
+    def still_seconds(self, now: float, radius: float = STILL_RADIUS) -> float:
+        """Tempo seguido em que o pé ficou dentro de um círculo. Andar zera a conta."""
+        pts = self.feet
+        if not pts:
+            return 0.0
+        limit = radius * radius
+        for i in range(len(pts)):
+            chunk = pts[i:]
+            cx = sum(p[1] for p in chunk) / len(chunk)
+            cy = sum(p[2] for p in chunk) / len(chunk)
+            if all((p[1] - cx) ** 2 + (p[2] - cy) ** 2 <= limit for p in chunk):
+                return now - chunk[0][0]
+        return 0.0
 
 
 class Tracker:
@@ -59,9 +84,11 @@ class Tracker:
                 free.remove(best)
                 best.prev_foot, best.foot, best.box, best.last_seen = best.foot, foot, box, now
                 best.hits += 1
+                best.note_foot(now)
                 seen.append(best)
             else:
                 t = Track(self._next, now, now, foot, box)
+                t.note_foot(now)
                 self._next += 1
                 self.tracks.append(t)
                 seen.append(t)

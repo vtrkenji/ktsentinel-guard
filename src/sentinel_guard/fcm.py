@@ -1,6 +1,7 @@
 import logging
 import threading
 import time
+from dataclasses import dataclass
 
 import requests
 
@@ -15,11 +16,58 @@ class FcmError(Exception):
     pass
 
 
-def build_message(topic: str, title: str, body: str) -> dict:
+# Mesmo canal que o app cria com som e prioridade máxima. Sem isso o Android
+# usa um canal genérico, o aviso chega sem som e some na bandeja.
+ALERT_CHANNEL_ID = "campainha_alertas"
+
+
+@dataclass(frozen=True)
+class Notice:
+    """Um aviso. O app usa source/kind/event_id para abrir a tela certa.
+
+    Sem source, o app trata como campainha (o firmware antigo não manda esses campos).
+    """
+
+    body: str
+    kind: str = "motion"
+    camera_id: int | None = None
+    camera_name: str = ""
+    event_id: int | None = None
+    source: str = "guard"
+
+    def fcm_data(self, title: str) -> dict[str, str]:
+        fields = {"source": self.source, "kind": self.kind, "title": title, "body": self.body}
+        if self.camera_id is not None:
+            fields["cameraId"] = str(self.camera_id)
+        if self.camera_name:
+            fields["cameraName"] = self.camera_name
+        if self.event_id is not None:
+            fields["eventId"] = str(self.event_id)
+        return fields
+
+
+def build_message(topic: str, title: str, body: str, data: dict | None = None) -> dict:
+    fields = {"source": "guard", "kind": "test", "title": title, "body": body}
+    if data:
+        fields.update(data)
+    fields["title"] = title
+    fields["body"] = body
     return {"message": {
         "topic": topic,
         "notification": {"title": title, "body": body},
-        "android": {"priority": "HIGH"},
+        "data": {k: str(v) for k, v in fields.items() if v is not None and str(v) != ""},
+        "android": {
+            "priority": "HIGH",
+            "ttl": "300s",
+            "notification": {
+                "channel_id": ALERT_CHANNEL_ID,
+                "sound": "default",
+                "default_sound": True,
+                "default_vibrate_timings": True,
+                "notification_priority": "PRIORITY_MAX",
+                "visibility": "PUBLIC",
+            },
+        },
     }}
 
 
@@ -41,8 +89,13 @@ class FcmSender:
                 self._creds.refresh(Request())
             return self._creds.token
 
-    def send(self, body: str, validate_only: bool = False, title: str | None = None) -> dict:
-        payload = build_message(self.cfg.topic, title or self.cfg.title, body)
+    def send(self, body: str | Notice, validate_only: bool = False, title: str | None = None) -> dict:
+        shown = title or self.cfg.title
+        if isinstance(body, Notice):
+            text, data = body.body, body.fcm_data(shown)
+        else:
+            text, data = body, None
+        payload = build_message(self.cfg.topic, shown, text, data)
         if validate_only:
             payload["validate_only"] = True
         try:

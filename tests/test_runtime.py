@@ -8,7 +8,7 @@ from sentinel_guard.config import Rules
 from sentinel_guard.camera import Camera
 from sentinel_guard.capture import CameraWorker
 from sentinel_guard.config import DetectionConfig, FcmConfig
-from sentinel_guard.fcm import FcmError, FcmSender, build_message
+from sentinel_guard.fcm import FcmError, FcmSender, Notice, build_message
 from sentinel_guard.server import SocketServer, request
 import pytest
 
@@ -46,9 +46,15 @@ def test_fcm_payload_matches_firmware_format():
     assert url == "https://fcm.googleapis.com/v1/projects/proj/messages:send"
     assert payload["message"]["topic"] == "sentinel_" + "b" * 32
     assert payload["message"]["notification"]["title"] == "kTsentinel - Casa"
+    assert payload["message"]["data"]["kind"] == "test"
     assert headers["Authorization"] == "Bearer tok" and "validate_only" not in payload
+    s.send(Notice(body="Pessoa parada: Portão", kind="loiter", camera_id=1,
+                  camera_name="Portão", event_id=9))
+    data = s._session.calls[1][1]["message"]["data"]
+    assert data["source"] == "guard" and data["kind"] == "loiter"
+    assert data["eventId"] == "9" and data["cameraId"] == "1"
     s.send("x", validate_only=True)
-    assert s._session.calls[1][1]["validate_only"] is True
+    assert s._session.calls[2][1]["validate_only"] is True
 
 
 def test_fcm_error():
@@ -149,7 +155,7 @@ def test_preview_one_frame_while_disarmed(tmp_path):
 def test_missing_person_model_is_degraded_fail_closed(tmp_path):
     sent = []
     am = AlertManager(tmp_path, Rules(require_person=True, min_event_seconds=0.01, notify=True),
-                      [lambda n, b: sent.append(b)])
+                      [lambda notice: sent.append(notice.body)])
     det = DetectionConfig(person_filter=True, person_model_dir=tmp_path / "no-model",
                           fps=50, warmup_seconds=0)
     w = CameraWorker(CAM, det, am, lambda: True, capture_factory=SteadyCap)
