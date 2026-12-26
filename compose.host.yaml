@@ -1,0 +1,35 @@
+# Produção no notebook: rede do host (RTSP + porta 8765 como antes).
+# Sem o plugin compose: scripts/docker-note.sh up
+services:
+  eye:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.eye
+    image: ktsentinel-eye:local
+    container_name: ktsentinel-eye
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ${SENTINEL_DATA_DIR:-/home/vitor/.local/share/ktsentinel-guard}/models:/models
+    environment:
+      SENTINEL_EYE_MODEL: /models/yolo26n.onnx
+      SENTINEL_EYE_BIND: "127.0.0.1"
+      SENTINEL_EYE_PORT: "8770"
+      SENTINEL_EYE_CONF: "0.25"
+
+  guard:
+    build: .
+    image: ktsentinel-guard:local
+    container_name: ktsentinel-guard
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - eye
+    volumes:
+      - ${SENTINEL_CONFIG_DIR:-/home/vitor/.config/ktsentinel-guard}:/config
+      - ${SENTINEL_DATA_DIR:-/home/vitor/.local/share/ktsentinel-guard}:/data
+    environment:
+      SENTINEL_CONFIG_DIR: /config
+      SENTINEL_DATA_DIR: /data
+      SENTINEL_GUARD_CONFIG: /config/config.container.toml
+      SENTINEL_EYE_URL: http://127.0.0.1:8770

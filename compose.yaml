@@ -1,0 +1,15 @@
+services:
+  guard:
+    build: .
+    image: ktsentinel-guard:local
+    container_name: ktsentinel-guard
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./docker/runtime/config:/config
+      - ./docker/runtime/data:/data
+    environment:
+      SENTINEL_CONFIG_DIR: /config
+      SENTINEL_DATA_DIR: /data
+      SENTINEL_API_BIND: "0.0.0.0"

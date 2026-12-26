@@ -36,6 +36,11 @@ def test_topics():
     assert is_sentinel_topic(t) and validate_topic(t) is None
 
 
+def test_person_eye_url(tmp_path):
+    cfg = load_config(write(tmp_path, BASE + "\n[detection]\nperson_eye_url = \"http://127.0.0.1:8770\"\n"))
+    assert cfg.detection.person_eye_url == "http://127.0.0.1:8770"
+
+
 def test_load_ok(tmp_path):
     cfg = load_config(write(tmp_path, BASE))
     assert cfg.fcm.enabled and cfg.cameras[0].detection_url == "rtsp://u:p@h/x"

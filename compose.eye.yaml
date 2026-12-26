@@ -1,0 +1,16 @@
+# Olho separado: troca/testa o modelo sem rebuildar o Guard.
+# Teste: podman compose -f compose.eye.yaml up --build
+services:
+  eye:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.eye
+    image: ktsentinel-eye:local
+    container_name: ktsentinel-eye
+    restart: unless-stopped
+    ports:
+      - "8770:8770"
+    volumes:
+      - ./docker/runtime/models:/models
+    environment:
+      SENTINEL_EYE_MODEL: /models/yolo26n.onnx

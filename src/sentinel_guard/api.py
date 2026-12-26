@@ -9,6 +9,9 @@ GET/PUT /v1/schedule        agenda: {"enabled":true,"windows":[{"days":[0,1],"st
 GET  /v1/events?limit=&since=&notified=1
 GET  /v1/snapshot?id=N&kind=peak|start   (JPEG)
 GET  /v1/preview?id=N                    (JPEG do stream, um frame)
+POST /v1/cameras                         cadastra câmera (canal do DVR ou URL RTSP)
+PUT  /v1/cameras/{id}                    nome, URLs, ativa, behavior_only
+DELETE /v1/cameras/{id}                  remove do Guard (overlay)
 PUT  /v1/cameras/{id}/geometry           zonas de scan, ignore, tripwire, loiter
 """
 import hmac
@@ -33,6 +36,7 @@ ROUTES = {
     ("POST", "/v1/test-notification"): "test_notification",
 }
 GEOM_RE = re.compile(r"^/v1/cameras/(\d+)/geometry$")
+CAM_RE = re.compile(r"^/v1/cameras/(\d+)$")
 
 
 MAX_FAILS = 5
@@ -48,6 +52,14 @@ def machine_ips(*extra: str) -> frozenset[str]:
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ips.add(info[4][0])
+    except OSError:
+        pass
+    # No container o hostname não é o do notebook; pega o IP da rota local.
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("1.1.1.1", 80))
+        ips.add(s.getsockname()[0])
+        s.close()
     except OSError:
         pass
     return frozenset(ips)
@@ -107,6 +119,10 @@ def make_handler(daemon, token: str, trusted_proxies=frozenset({"127.0.0.1"}), l
             url = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 65536:
+                    return self._json(413, {"ok": False, "error": "corpo grande demais"})
+                raw_body = self.rfile.read(n) if n else b"{}"
                 if method == "GET" and url.path == "/v1/events":
                     since = q.get("since")
                     res = daemon.cmd_list_events(limit=min(int(q.get("limit", 50)), 500), since=since,
@@ -121,30 +137,27 @@ def make_handler(daemon, token: str, trusted_proxies=frozenset({"127.0.0.1"}), l
                     jpeg = daemon.cmd_preview(q["id"])
                     return self._send(200, jpeg, "image/jpeg")
                 elif method == "PUT" and (m := GEOM_RE.match(url.path)):
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n > 65536:
-                        return self._json(413, {"ok": False, "error": "corpo grande demais"})
-                    res = daemon.cmd_set_geometry(m.group(1), json.loads(self.rfile.read(n) or b"{}"))
+                    res = daemon.cmd_set_geometry(m.group(1), json.loads(raw_body or b"{}"))
+                elif method == "POST" and url.path == "/v1/cameras":
+                    res = daemon.cmd_add_camera(**json.loads(raw_body or b"{}"))
+                elif method == "PUT" and (m := CAM_RE.match(url.path)):
+                    res = daemon.cmd_update_camera(m.group(1), **json.loads(raw_body or b"{}"))
+                elif method == "DELETE" and (m := CAM_RE.match(url.path)):
+                    res = daemon.cmd_delete_camera(m.group(1))
                 elif method == "GET" and url.path == "/v1/schedule":
                     res = daemon.cmd_get_schedule()
                 elif method == "GET" and url.path == "/v1/settings":
                     res = daemon.cmd_get_settings()
                 elif method == "PUT" and url.path == "/v1/settings":
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n > 65536:
-                        return self._json(413, {"ok": False, "error": "corpo grande demais"})
-                    res = daemon.cmd_set_settings(json.loads(self.rfile.read(n) or b"{}"))
+                    res = daemon.cmd_set_settings(json.loads(raw_body or b"{}"))
                 elif method == "PUT" and url.path == "/v1/schedule":
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n > 65536:
-                        return self._json(413, {"ok": False, "error": "corpo grande demais"})
-                    body = json.loads(self.rfile.read(n) or b"{}")
+                    body = json.loads(raw_body or b"{}")
                     res = daemon.cmd_set_schedule(body["windows"], body.get("enabled", True))
                 elif (method, url.path) in ROUTES:
                     res = getattr(daemon, f"cmd_{ROUTES[(method, url.path)]}")()
                 else:
                     return self._json(404, {"ok": False, "error": "rota desconhecida"})
-            except (KeyError, ValueError) as e:
+            except (KeyError, ValueError, TypeError) as e:
                 return self._json(400, {"ok": False, "error": f"parâmetro inválido: {e}"})
             except Exception as e:
                 log.exception("erro na API")
@@ -159,6 +172,9 @@ def make_handler(daemon, token: str, trusted_proxies=frozenset({"127.0.0.1"}), l
 
         def do_POST(self):
             self._route("POST")
+
+        def do_DELETE(self):
+            self._route("DELETE")
 
     return Handler
 

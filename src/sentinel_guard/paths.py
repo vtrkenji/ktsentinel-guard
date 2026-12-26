@@ -3,6 +3,8 @@ from pathlib import Path
 
 
 def config_dir() -> Path:
+    if custom := os.environ.get("SENTINEL_CONFIG_DIR"):
+        return Path(custom)
     return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ktsentinel-guard"
 
 
@@ -11,6 +13,8 @@ def default_config_path() -> Path:
 
 
 def default_data_dir() -> Path:
+    if custom := os.environ.get("SENTINEL_DATA_DIR"):
+        return Path(custom)
     return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "ktsentinel-guard"
 
 

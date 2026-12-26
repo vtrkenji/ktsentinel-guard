@@ -58,6 +58,11 @@ input[type=range]{width:160px;accent-color:var(--gold)}
 .seg{position:absolute;top:0;height:100%;background:#2e6a48}
 .now{position:absolute;top:-3px;width:2px;height:16px;background:var(--gold)}
 #login{max-width:420px;margin:48px auto;padding:24px}
+.formgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin:12px 0}
+.formgrid label,.camedit label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--dim)}
+.formgrid input,.formgrid select,.camedit input,.camedit select{width:100%}
+.camactions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.camedit{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin-top:10px}
 </style></head><body>
 <header>
   <div class="brand"><b><i>kT</i>sentinel</b><small>GUARD · LOCAL</small></div>
@@ -73,6 +78,7 @@ input[type=range]{width:160px;accent-color:var(--gold)}
 <div id="warn"></div>
 <nav id="tabs" class="hidden">
   <button type="button" class="tab on" data-t="home">Início</button>
+  <button type="button" class="tab" data-t="cam">Câmeras</button>
   <button type="button" class="tab" data-t="z">Zonas</button>
   <button type="button" class="tab" data-t="sch">Agenda</button>
   <button type="button" class="tab" data-t="ev">Eventos</button>
@@ -85,7 +91,37 @@ input[type=range]{width:160px;accent-color:var(--gold)}
   <p id="err" style="color:#ff6b6b"></p>
 </div>
 <div id="home" class="page hidden">
+  <p><button type="button" class="primary" id="goAddCam">Adicionar câmera</button></p>
   <div id="cams" class="cams"></div>
+</div>
+<div id="campage" class="page hidden">
+  <p class="dim">Cadastre a câmera aqui. Se ela estiver no mesmo DVR, basta o canal: o Guard copia usuário e senha da câmera que já funciona. Depois desenhe scan, ignore, tripwire e loiter na aba Zonas.</p>
+  <div class="card" style="padding:16px">
+    <b>Nova câmera</b>
+    <div class="formgrid">
+      <label>Nome <input id="ncName" maxlength="40" placeholder="Varanda"></label>
+      <label>Como conectar
+        <select id="ncMode">
+          <option value="dvr">mesmo DVR, outro canal</option>
+          <option value="url">URL RTSP completa</option>
+        </select>
+      </label>
+      <label id="ncChWrap">Canal <input id="ncChannel" type="number" min="1" max="64" value="2"></label>
+      <label id="ncCopyWrap">Copiar acesso de <select id="ncCopy"></select></label>
+      <label id="ncUrlWrap" class="hidden">URL RTSP principal <input id="ncUrl" type="password" autocomplete="off" placeholder="rtsp://..."></label>
+      <label id="ncUrl2Wrap" class="hidden">URL RTSP secundária (opcional) <input id="ncUrl2" type="password" autocomplete="off" placeholder="rtsp://..."></label>
+      <label>Aviso
+        <select id="ncBO">
+          <option value="false">pessoa na área de scan</option>
+          <option value="true">só tripwire/loiter</option>
+          <option value="inherit">seguir o ajuste global</option>
+        </select>
+      </label>
+    </div>
+    <p><button type="button" class="primary" id="addCam">Salvar câmera</button></p>
+    <p id="camMsg" class="dim"></p>
+  </div>
+  <div id="camList" class="cams" style="margin-top:16px"></div>
 </div>
 <div id="zones" class="page hidden">
   <p class="dim">A foto da câmera carrega sozinha (um snapshot, não vídeo). Desenhe scan, ignore, tripwire e loiter em cima dela. <b>Nova foto</b> pega outro frame.</p>
@@ -193,7 +229,7 @@ async function loadStatus(){
   if(s.status==401||s.status==429){
     localStorage.removeItem("ktsentinel-token");sessionStorage.removeItem("token");token="";authed=false;
     $("login").classList.remove("hidden");$("tabs").classList.add("hidden");
-    ["home","zones","sch","ev","set"].forEach(id=>$(id).classList.add("hidden"));
+    ["home","campage","zones","sch","ev","set"].forEach(id=>$(id).classList.add("hidden"));
     $("err").textContent=s.status==429?"Muitas tentativas. Aguarde 5 minutos.":"Token inválido.";
     return false;
   }
@@ -207,8 +243,9 @@ async function loadStatus(){
   $("warn").textContent=w.join(" · ");
   return true;
 }
+function pageId(){return tab==="z"?"zones":tab==="cam"?"campage":tab}
 function showTab(){
-  ["home","zones","sch","ev","set"].forEach(id=>$(id).classList.toggle("hidden", id!==(tab==="z"?"zones":tab)));
+  ["home","campage","zones","sch","ev","set"].forEach(id=>$(id).classList.toggle("hidden", id!==pageId()));
   document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("on", b.dataset.t===tab));
 }
 async function load(){
@@ -217,8 +254,9 @@ async function load(){
   if(tab==="home"){
     const box=$("cams");box.innerHTML="";
     cams.forEach(c=>box.append(camCard(c)));
-    if(!cams.length) box.innerHTML='<p class="dim">Nenhuma câmera ativa.</p>';
-  } else if(tab==="ev") await loadEvents();
+    if(!cams.length) box.innerHTML='<p class="dim">Nenhuma câmera ainda. Use Adicionar câmera.</p>';
+  } else if(tab==="cam") loadCamPage();
+  else if(tab==="ev") await loadEvents();
   else if(tab==="z"){ fillCams(); await loadStill(); }
   else if(tab==="sch") await loadSch();
   else if(tab==="set") await loadSet();
@@ -257,7 +295,7 @@ function showBlob(b){
 }
 async function loadStill(force=false){
   const id=$("cam").value;
-  if(!id){msg("gmsg","escolha uma câmera");return}
+  if(!id){msg("gmsg","cadastre uma câmera na aba Câmeras");return}
   if(!force && stillCam===id && imgUrl) return;
   msg("gmsg","carregando snapshot da câmera…");
   let r=await api("/v1/preview?id="+id), src="frame atual";
@@ -463,6 +501,120 @@ $("clear").onclick=()=>{
   else if(tool==="tripwire") geo.tripwires=[];
   else geo.loiter_zone=[];
   draft=[];draw();
+};
+function nextChannel(){
+  const used=cams.map(c=>c.dvrChannel).filter(n=>n!=null);
+  return used.length?Math.max(...used)+1:2;
+}
+function dvrCams(){return cams.filter(c=>c.dvrChannel!=null)}
+function syncCamMode(){
+  const dvr=$("ncMode").value==="dvr" && dvrCams().length;
+  if($("ncMode").value==="dvr" && !dvrCams().length) $("ncMode").value="url";
+  const urlMode=$("ncMode").value==="url";
+  $("ncChWrap").classList.toggle("hidden", urlMode);
+  $("ncCopyWrap").classList.toggle("hidden", urlMode);
+  $("ncUrlWrap").classList.toggle("hidden", !urlMode);
+  $("ncUrl2Wrap").classList.toggle("hidden", !urlMode);
+}
+function fillCopy(){
+  const sel=$("ncCopy");
+  sel.innerHTML=dvrCams().map(c=>`<option value="${c.id}">${c.id}: ${c.name} (canal ${c.dvrChannel})</option>`).join("");
+}
+function camManageCard(c){
+  const d=document.createElement("div");d.className="card cam";
+  const ch=c.dvrChannel!=null?("canal "+c.dvrChannel):"URL própria";
+  d.innerHTML=`<h3><span class="dot ${c.state||""}"></span>${c.name||("Câmera "+c.id)}</h3>
+    <div class="dim">id ${c.id} · ${c.state||"?"} · ${ch}${c.isActive===false?" · desligada":""}</div>
+    <div class="dim">${c.rtspUrl||""}</div>
+    <div class="camactions">
+      <button type="button" data-a="z">Desenhar zonas</button>
+      <button type="button" data-a="e">Editar</button>
+      <button type="button" data-a="t">Testar foto</button>
+      <button type="button" data-a="x">Remover</button>
+    </div>
+    <div class="camedit hidden"></div>
+    <p class="dim camnote"></p>`;
+  const note=d.querySelector(".camnote");
+  d.querySelector('[data-a="z"]').onclick=()=>openZones(c.id);
+  d.querySelector('[data-a="t"]').onclick=async()=>{
+    note.textContent="pedindo um frame…";
+    const r=await api("/v1/preview?id="+c.id);
+    note.textContent=r.ok?"foto OK — a câmera respondeu":"sem frame (confira canal/URL e se está online)";
+  };
+  d.querySelector('[data-a="x"]').onclick=async()=>{
+    if(!confirm("Remover "+(c.name||c.id)+" do Guard?")) return;
+    const r=await api("/v1/cameras/"+c.id,{method:"DELETE"});
+    const j=await r.json();
+    msg("camMsg", j.ok?"câmera removida":(j.error||"erro"));
+    if(j.ok) load();
+  };
+  d.querySelector('[data-a="e"]').onclick=()=>{
+    const box=d.querySelector(".camedit");
+    box.classList.toggle("hidden");
+    if(box.classList.contains("hidden")||box.dataset.ready) return;
+    box.dataset.ready="1";
+    box.innerHTML=`<label>Nome <input data-k="name" value=""></label>
+      <label>Canal do DVR <input data-k="channel" type="number" min="1" max="64"></label>
+      <label>URL RTSP (vazio = manter) <input data-k="url" type="password" autocomplete="off"></label>
+      <label>Ativa <select data-k="active"><option value="true">sim</option><option value="false">não</option></select></label>
+      <label>Aviso <select data-k="bo"><option value="inherit">seguir global</option><option value="true">só tripwire/loiter</option><option value="false">pessoa na scan</option></select></label>
+      <button type="button" class="primary" data-k="save">Salvar</button>`;
+    box.querySelector('[data-k="name"]').value=c.name||"";
+    if(c.dvrChannel!=null) box.querySelector('[data-k="channel"]').value=c.dvrChannel;
+    box.querySelector('[data-k="active"]').value=c.isActive===false?"false":"true";
+    box.querySelector('[data-k="bo"]').value=c.behaviorOnly===null||c.behaviorOnly===undefined?"inherit":String(c.behaviorOnly);
+    box.querySelector('[data-k="save"]').onclick=async()=>{
+      const body={name:box.querySelector('[data-k="name"]').value,
+        isActive:box.querySelector('[data-k="active"]').value==="true",
+        behaviorOnly: box.querySelector('[data-k="bo"]').value==="inherit"?null: box.querySelector('[data-k="bo"]').value==="true"};
+      const url=box.querySelector('[data-k="url"]').value.trim();
+      const channel=box.querySelector('[data-k="channel"]').value;
+      if(url) body.rtspUrl=url;
+      else if(channel) body.channel=Number(channel);
+      const r=await api("/v1/cameras/"+c.id,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      const j=await r.json();
+      note.textContent=j.ok?"câmera atualizada":(j.error||"erro");
+      if(j.ok) load();
+    };
+  };
+  return d;
+}
+function loadCamPage(){
+  fillCopy();
+  $("ncChannel").value=nextChannel();
+  syncCamMode();
+  const box=$("camList");box.innerHTML="";
+  cams.forEach(c=>box.append(camManageCard(c)));
+  if(!cams.length) box.innerHTML='<p class="dim">Nenhuma câmera cadastrada.</p>';
+}
+async function openZones(id){
+  tab="z"; showTab();
+  if(!await loadStatus()) return;
+  fillCams();
+  $("cam").value=String(id);
+  const c=currentCam(); if(c) applyCam(c);
+  stillCam=null; await loadStill(true);
+}
+$("ncMode").onchange=syncCamMode;
+$("goAddCam").onclick=()=>{tab="cam";load()};
+$("addCam").onclick=async()=>{
+  const body={name:$("ncName").value.trim(),
+    behaviorOnly:$("ncBO").value==="inherit"?null:$("ncBO").value==="true"};
+  if($("ncMode").value==="dvr"){
+    body.channel=Number($("ncChannel").value);
+    if($("ncCopy").value) body.copyFrom=Number($("ncCopy").value);
+  } else {
+    body.rtspUrl=$("ncUrl").value.trim();
+    const u2=$("ncUrl2").value.trim();
+    if(u2) body.rtspUrlSecondary=u2;
+  }
+  msg("camMsg","salvando e conectando…");
+  const r=await api("/v1/cameras",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j=await r.json();
+  if(!j.ok){msg("camMsg", j.error||"não foi possível salvar");return}
+  $("ncName").value="";$("ncUrl").value="";$("ncUrl2").value="";
+  msg("camMsg","câmera "+j.result.id+" salva. Abrindo zonas para desenhar a área.");
+  await openZones(j.result.id);
 };
 $("foto").onclick=()=>loadStill(true);
 $("saveg").onclick=async()=>{

@@ -1,0 +1,30 @@
+# Config do Guard em container. Copie para docker/runtime/config/config.toml
+# e rode: chmod 600 docker/runtime/config/config.toml
+# NUNCA commite o arquivo preenchido.
+
+[general]
+armed = false
+data_dir = "/data"
+notify = false
+require_person = true
+behavior_only = true
+
+[api]
+enabled = true
+bind = "0.0.0.0"
+port = 8765
+token_file = "/config/api-token"
+
+[fcm]
+project_id = ""
+topic = ""
+title = "kTsentinel - Casa"
+
+[detection]
+person_filter = true
+person_confidence = 0.5
+person_model_dir = "/data/models"
+sensitivity = 5
+fps = 5
+
+# Câmeras: acrescente [[cameras]] ou use a aba Câmeras da página.

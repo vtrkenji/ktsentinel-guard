@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.venv-ci
+build
+dist
+*.egg-info
+__pycache__
+.pytest_cache
+tests
+docker/runtime
+*.db
+snapshots
+clips
+config.toml
+*service-account*.json

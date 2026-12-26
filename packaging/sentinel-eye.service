@@ -1,0 +1,18 @@
+[Unit]
+Description=kTsentinel Eye (YOLO pessoa, só localhost)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=SENTINEL_EYE_MODEL=%h/.local/share/ktsentinel-guard/models/yolo26n.onnx
+Environment=SENTINEL_EYE_BIND=127.0.0.1
+Environment=SENTINEL_EYE_PORT=8770
+Environment=SENTINEL_EYE_CONF=0.25
+WorkingDirectory=%h/.local/share/ktsentinel-eye
+ExecStart=%h/.local/share/ktsentinel-eye/venv/bin/python %h/.local/share/ktsentinel-eye/server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

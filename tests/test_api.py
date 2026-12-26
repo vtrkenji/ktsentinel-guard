@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 import numpy as np
 
 from sentinel_guard.alerts import AlertManager
-from sentinel_guard.api import ApiServer
+from sentinel_guard.api import ApiServer, machine_ips
 from sentinel_guard.camera import Camera
 from sentinel_guard.config import ApiConfig, Rules
 
@@ -45,6 +45,18 @@ class FakeDaemon:
     def cmd_set_geometry(self, camera_id, values):
         self.geometry = (int(camera_id), values)
         return {"id": int(camera_id), "ok": True}
+
+    def cmd_add_camera(self, **values):
+        self.added = values
+        return {"id": 2, "name": values.get("name")}
+
+    def cmd_update_camera(self, camera_id, **values):
+        self.updated = (int(camera_id), values)
+        return {"id": int(camera_id), **values}
+
+    def cmd_delete_camera(self, camera_id):
+        self.deleted = int(camera_id)
+        return {"id": int(camera_id), "removed": True}
 
 
 def call(base, path, method="GET", token=TOKEN, forwarded=None):
@@ -99,6 +111,26 @@ def test_api(tmp_path):
         with urllib.request.urlopen(req, timeout=5) as r:
             assert json.loads(r.read())["ok"] is True
         assert d.geometry[0] == 1
+        req = urllib.request.Request(
+            base + "/v1/cameras", method="POST",
+            data=json.dumps({"name": "Varanda", "channel": 2}).encode(),
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert json.loads(r.read())["result"]["name"] == "Varanda"
+        assert d.added["channel"] == 2
+        req = urllib.request.Request(
+            base + "/v1/cameras/2", method="PUT",
+            data=json.dumps({"name": "Varanda norte"}).encode(),
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert json.loads(r.read())["ok"] is True
+        assert d.updated[0] == 2
+        req = urllib.request.Request(
+            base + "/v1/cameras/2", method="DELETE",
+            headers={"Authorization": f"Bearer {TOKEN}"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert json.loads(r.read())["result"]["removed"] is True
+        assert d.deleted == 2
         assert json.loads(call(base, "/v1/test-notification", "POST")[2])["result"]["sent"] == 1
     finally:
         api.close()
@@ -124,7 +156,7 @@ def test_web_page_is_public(tmp_path):
     try:
         code, ctype, body = call(f"http://127.0.0.1:{api.address[1]}", "/", token=None)
         assert code == 200 and ctype.startswith("text/html") and b"kTsentinel Guard" in body
-        assert b"Zonas" in body and b"Agenda" in body and TOKEN.encode() not in body
+        assert b"Zonas" in body and b"C\xc3\xa2meras" in body and b"Agenda" in body and TOKEN.encode() not in body
     finally:
         api.close()
 
@@ -169,3 +201,9 @@ def test_lockout_uses_forwarded_ip_from_local_proxy(tmp_path):
         assert hit("198.51.100.1", TOKEN) == 200  # outro IP externo não é afetado
     finally:
         api.close()
+
+
+def test_machine_ips_includes_loopback_and_bind():
+    ips = machine_ips("192.168.15.200")
+    assert "127.0.0.1" in ips
+    assert "192.168.15.200" in ips

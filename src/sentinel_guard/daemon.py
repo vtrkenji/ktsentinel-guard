@@ -6,12 +6,14 @@ from datetime import datetime
 import threading
 
 from .alerts import AlertManager
+from .camera import MAX_CAMERAS, validate_camera_name
 from .config import (
-    apply_geometry_overlay, apply_settings, current_settings, parse_geometry,
-    parse_window, validate_settings,
+    apply_geometry_overlay, apply_settings, current_settings, next_camera_id,
+    parse_geometry, parse_window, read_cameras_overlay, resolve_camera_urls,
+    validate_settings, write_cameras_overlay,
 )
 from .capture import CameraWorker
-from .config import Config, load_config
+from .config import Config, ConfigError, load_config
 from .fcm import FcmSender, Notice, NtfySender, with_retries
 from .paths import socket_path
 from .person import model_available
@@ -201,7 +203,7 @@ class Daemon:
     def cmd_status(self):
         with self._lock:
             r, d = self.cfg.rules, self.cfg.detection
-            cams = [w.status() for w in self.workers]
+            cams = self._camera_statuses()
             if d.person_filter:
                 person_model = "ok" if self._person_model_ok() else "missing"
                 if any(c.get("personModel") == "error" for c in cams):
@@ -226,6 +228,22 @@ class Daemon:
                 "cameras": cams, "warnings": warnings,
                 "fcmConfigured": self.cfg.fcm.enabled, "ntfyConfigured": self.cfg.ntfy.enabled,
             }
+
+    def _camera_statuses(self):
+        by_id = {w.camera.id: w.status() for w in self.workers}
+        out = []
+        for c in self.cfg.cameras:
+            if c.id in by_id:
+                out.append(by_id[c.id])
+            else:
+                out.append({**c.to_json(),
+                            "state": "inactive" if not c.is_active else "offline",
+                            "lastFrameAgeSeconds": None,
+                            "lastError": None if not c.is_active else "câmera ainda não iniciou",
+                            "reconnects": 0, "motionEvents": 0,
+                            "usingSecondary": bool(c.rtsp_url_secondary),
+                            "personModel": "off", "analytics": c.analytics})
+        return out
 
     def cmd_get_schedule(self):
         with self._lock:
@@ -300,6 +318,109 @@ class Daemon:
 
     def cmd_list_cameras(self):
         return [c.to_json() for c in self.cfg.cameras]
+
+    def _reload_cameras(self) -> None:
+        if self.workers or self.alerts is not None:
+            self.cmd_reload_config()
+            return
+        self.cfg = load_config(self.config_path)
+        try:
+            apply_geometry_overlay(self.cfg)
+        except Exception as e:
+            log.error("geometry.json ignorado: %s", e)
+
+    def _overlay_entry(self, cam) -> dict:
+        entry = {"id": cam.id, "name": cam.name, "rtsp_url": cam.rtsp_url,
+                 "rtsp_url_secondary": cam.rtsp_url_secondary, "is_active": cam.is_active}
+        if cam.behavior_only is not None:
+            entry["behavior_only"] = cam.behavior_only
+        return entry
+
+    def cmd_add_camera(self, **values):
+        """Cadastra câmera em cameras.json. Canal do DVR copia usuário/senha da câmera modelo."""
+        try:
+            name = validate_camera_name(values.get("name"))
+        except ValueError as e:
+            raise ValueError(str(e)) from e
+        with self._lock:
+            if len(self.cfg.cameras) >= MAX_CAMERAS:
+                raise ValueError(f"no máximo {MAX_CAMERAS} câmeras")
+            try:
+                url, url2 = resolve_camera_urls(self.cfg, values)
+            except ConfigError as e:
+                raise ValueError(str(e)) from e
+            cid = next_camera_id(self.cfg)
+            active = bool(values.get("is_active", values.get("isActive", True)))
+            bo = values.get("behavior_only", values.get("behaviorOnly", False))
+            if bo is not None and not isinstance(bo, bool):
+                raise ValueError("behavior_only deve ser true/false")
+            overlay = read_cameras_overlay(self.cfg)
+            overlay["deleted"] = [i for i in overlay["deleted"] if i != cid]
+            overlay["cameras"] = [c for c in overlay["cameras"] if int(c.get("id", -1)) != cid]
+            entry = {"id": cid, "name": name, "rtsp_url": url, "rtsp_url_secondary": url2,
+                     "is_active": active}
+            if bo is not None:
+                entry["behavior_only"] = bo
+            overlay["cameras"].append(entry)
+            write_cameras_overlay(self.cfg, overlay)
+            log.info("câmera %d (%s) adicionada", cid, name)
+        self._reload_cameras()
+        cam = next(c for c in self.cfg.cameras if c.id == cid)
+        return cam.to_json()
+
+    def cmd_update_camera(self, camera_id, **values):
+        cid = int(camera_id)
+        with self._lock:
+            cam = next((c for c in self.cfg.cameras if c.id == cid), None)
+            if cam is None:
+                raise ValueError(f"câmera {cid} desconhecida")
+            overlay = read_cameras_overlay(self.cfg)
+            try:
+                if "name" in values and values["name"] is not None:
+                    cam.name = validate_camera_name(values["name"])
+                if any(k in values for k in ("rtsp_url", "rtspUrl", "rtsp_url_secondary", "rtspUrlSecondary",
+                                             "channel", "dvrChannel", "copy_from", "copyFrom")):
+                    cam.rtsp_url, cam.rtsp_url_secondary = resolve_camera_urls(self.cfg, values, existing=cam)
+            except (ConfigError, ValueError) as e:
+                raise ValueError(str(e)) from e
+            if "is_active" in values or "isActive" in values:
+                cam.is_active = bool(values.get("is_active", values.get("isActive")))
+            if "behavior_only" in values or "behaviorOnly" in values:
+                bo = values.get("behavior_only", values.get("behaviorOnly"))
+                if bo is not None and not isinstance(bo, bool):
+                    raise ValueError("behavior_only deve ser true/false")
+                cam.behavior_only = bo
+            overlay["deleted"] = [i for i in overlay["deleted"] if i != cid]
+            overlay["cameras"] = [c for c in overlay["cameras"] if int(c.get("id", -1)) != cid]
+            overlay["cameras"].append(self._overlay_entry(cam))
+            write_cameras_overlay(self.cfg, overlay)
+            log.info("câmera %d (%s) atualizada", cid, cam.name)
+        self._reload_cameras()
+        cam = next(c for c in self.cfg.cameras if c.id == cid)
+        return cam.to_json()
+
+    def cmd_delete_camera(self, camera_id):
+        cid = int(camera_id)
+        with self._lock:
+            cam = next((c for c in self.cfg.cameras if c.id == cid), None)
+            if cam is None:
+                raise ValueError(f"câmera {cid} desconhecida")
+            overlay = read_cameras_overlay(self.cfg)
+            overlay["cameras"] = [c for c in overlay["cameras"] if int(c.get("id", -1)) != cid]
+            if cid not in overlay["deleted"]:
+                overlay["deleted"].append(cid)
+            write_cameras_overlay(self.cfg, overlay)
+            geo_path = self._geometry_file()
+            try:
+                geo = json.loads(geo_path.read_text())
+                if str(cid) in geo:
+                    geo.pop(str(cid), None)
+                    geo_path.write_text(json.dumps(geo))
+            except Exception:
+                pass
+            log.info("câmera %d (%s) removida", cid, cam.name)
+        self._reload_cameras()
+        return {"id": cid, "removed": True}
 
     def cmd_preview(self, camera_id):
         cid = int(camera_id)

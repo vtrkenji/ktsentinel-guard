@@ -6,7 +6,10 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .camera import Camera
+from .camera import (
+    MAX_CAMERAS, Camera, dvr_channel, retarget_dvr_url, url_is_redacted,
+    validate_camera_name, validate_rtsp_url,
+)
 from .paths import default_data_dir
 from .topics import validate_topic
 
@@ -46,6 +49,7 @@ class DetectionConfig:
     person_check_seconds: float = 1.0
     person_min_hits: int = 2          # detecções de pessoa seguidas para confirmar (evita falso positivo de 1 frame)
     person_model_dir: Path | None = None
+    person_eye_url: str = ""          # se preenchido, o Guard pede as caixas ao container do olho
 
 
 @dataclass
@@ -208,6 +212,161 @@ def parse_geometry(data: dict, cam_id=0) -> dict:
     return out
 
 
+def cameras_overlay_path(cfg: Config) -> Path:
+    return cfg.data_dir / "cameras.json"
+
+
+def camera_from_dict(c: dict) -> Camera:
+    for req in ("id", "name", "rtsp_url"):
+        if req not in c:
+            raise ConfigError(f"Câmera sem campo '{req}': {c}")
+    return Camera(
+        id=int(c["id"]), name=c["name"], rtsp_url=c["rtsp_url"],
+        rtsp_url_secondary=c.get("rtsp_url_secondary") or None,
+        is_active=bool(c.get("is_active", True)),
+        sensitivity=c.get("sensitivity"),
+        min_area_pct=c.get("min_area_pct"),
+        min_consecutive_frames=c.get("min_consecutive_frames"),
+        ignore_zones=_zones(c, "ignore_zones"),
+        include_zones=_zones(c, "include_zones"),
+        tripwires=_tripwires(c),
+        loiter_seconds=float(c["loiter_seconds"]) if c.get("loiter_seconds") else None,
+        loiter_zone=(_zones({"id": c["id"], "z": [c["loiter_zone"]]}, "z")[0] if c.get("loiter_zone") else []),
+        behavior_only=bool(c["behavior_only"]) if "behavior_only" in c else None,
+    )
+
+
+def read_cameras_overlay(cfg: Config, require_private: bool = True) -> dict:
+    path = cameras_overlay_path(cfg)
+    try:
+        if require_private:
+            check_private(path)
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {"cameras": [], "deleted": []}
+    except ConfigError:
+        raise
+    except Exception as e:
+        raise ConfigError(f"cameras.json inválido: {e}") from e
+    if not isinstance(data, dict):
+        raise ConfigError("cameras.json deve ser um objeto")
+    cams = data.get("cameras") or []
+    deleted = data.get("deleted") or []
+    if not isinstance(cams, list) or not isinstance(deleted, list):
+        raise ConfigError("cameras.json: cameras e deleted devem ser listas")
+    return {"cameras": cams, "deleted": [int(x) for x in deleted]}
+
+
+def write_cameras_overlay(cfg: Config, data: dict) -> None:
+    path = cameras_overlay_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"cameras": data.get("cameras") or [],
+                               "deleted": data.get("deleted") or []}, ensure_ascii=False, indent=2))
+    tmp.chmod(0o600)
+    tmp.replace(path)
+    path.chmod(0o600)
+
+
+def apply_cameras_overlay(cfg: Config, require_private: bool = True) -> None:
+    """cameras.json (página do notebook) acrescenta ou ajusta câmeras do config.toml."""
+    data = read_cameras_overlay(cfg, require_private=require_private)
+    deleted = set(data["deleted"])
+    if deleted:
+        cfg.cameras = [c for c in cfg.cameras if c.id not in deleted]
+    by_id = {c.id: c for c in cfg.cameras}
+    seen_overlay = set()
+    for raw in data["cameras"]:
+        if not isinstance(raw, dict) or "id" not in raw:
+            raise ConfigError("cameras.json: cada câmera precisa de id")
+        cid = int(raw["id"])
+        if cid in seen_overlay:
+            raise ConfigError(f"id de câmera duplicado no overlay: {cid}")
+        seen_overlay.add(cid)
+        if cid in deleted:
+            continue
+        existing = by_id.get(cid)
+        if existing is None:
+            try:
+                raw = {**raw, "id": cid, "name": validate_camera_name(raw.get("name")),
+                       "rtsp_url": validate_rtsp_url(raw.get("rtsp_url") or "")}
+                if raw.get("rtsp_url_secondary"):
+                    raw["rtsp_url_secondary"] = validate_rtsp_url(raw["rtsp_url_secondary"])
+            except ValueError as e:
+                raise ConfigError(str(e)) from e
+            cam = camera_from_dict(raw)
+            cfg.cameras.append(cam)
+            by_id[cid] = cam
+            continue
+        try:
+            if "name" in raw:
+                existing.name = validate_camera_name(raw["name"])
+            if raw.get("rtsp_url"):
+                existing.rtsp_url = validate_rtsp_url(raw["rtsp_url"])
+            if "rtsp_url_secondary" in raw:
+                sec = raw.get("rtsp_url_secondary")
+                existing.rtsp_url_secondary = validate_rtsp_url(sec) if sec else None
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+        if "is_active" in raw:
+            existing.is_active = bool(raw["is_active"])
+        if "behavior_only" in raw:
+            v = raw["behavior_only"]
+            existing.behavior_only = None if v is None else bool(v)
+    if len(cfg.cameras) > MAX_CAMERAS:
+        raise ConfigError(f"no máximo {MAX_CAMERAS} câmeras")
+    ids = [c.id for c in cfg.cameras]
+    if len(ids) != len(set(ids)):
+        raise ConfigError("id de câmera duplicado")
+
+
+def next_camera_id(cfg: Config) -> int:
+    return max([c.id for c in cfg.cameras] + [0]) + 1
+
+
+def resolve_camera_urls(cfg: Config, values: dict, existing: Camera | None = None) -> tuple[str, str | None]:
+    """Monta URLs RTSP: canal do DVR (copia credenciais) ou URL completa."""
+    channel = values.get("channel", values.get("dvrChannel"))
+    copy_from = values.get("copy_from", values.get("copyFrom"))
+    url = values.get("rtsp_url", values.get("rtspUrl"))
+    url2 = values.get("rtsp_url_secondary", values.get("rtspUrlSecondary"))
+    if channel not in (None, ""):
+        src = None
+        if copy_from not in (None, ""):
+            src = next((c for c in cfg.cameras if c.id == int(copy_from)), None)
+            if src is None:
+                raise ConfigError(f"câmera modelo {copy_from} desconhecida")
+        else:
+            src = next((c for c in cfg.cameras if dvr_channel(c.rtsp_url) is not None), None)
+        if src is None:
+            raise ConfigError("nenhuma câmera do DVR para copiar; cole a URL RTSP")
+        try:
+            primary = retarget_dvr_url(src.rtsp_url, int(channel))
+            secondary = retarget_dvr_url(src.rtsp_url_secondary, int(channel)) if src.rtsp_url_secondary else None
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+        return primary, secondary
+    if url_is_redacted(url) or url in (None, ""):
+        if existing is None:
+            raise ConfigError("informe a URL RTSP ou o canal do DVR")
+        primary = existing.rtsp_url
+    else:
+        try:
+            primary = validate_rtsp_url(url)
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+    if url_is_redacted(url2) or url2 is None:
+        secondary = existing.rtsp_url_secondary if existing else None
+    elif url2 == "":
+        secondary = None
+    else:
+        try:
+            secondary = validate_rtsp_url(url2)
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+    return primary, secondary
+
+
 def apply_geometry_overlay(cfg: Config) -> None:
     """geometry.json (desenhado na página do notebook) sobrepõe zonas do config.toml."""
     path = cfg.data_dir / "geometry.json"
@@ -293,6 +452,7 @@ def load_config(path: Path, require_private: bool = True) -> Config:
         if k in d and k != "person_model_dir":
             setattr(dd, k, type(getattr(dd, k))(d[k]))
     dd.person_model_dir = _expand(d["person_model_dir"]) if d.get("person_model_dir") else cfg.data_dir / "models"
+    dd.person_eye_url = str(d.get("person_eye_url") or "").strip()
     if cfg.rules.require_person and not dd.person_filter:
         raise ConfigError("require_person exige [detection].person_filter = true")
     if not 1 <= dd.sensitivity <= 10:
@@ -301,26 +461,11 @@ def load_config(path: Path, require_private: bool = True) -> Config:
 
     seen = set()
     for c in raw.get("cameras", []):
-        for req in ("id", "name", "rtsp_url"):
-            if req not in c:
-                raise ConfigError(f"Câmera sem campo '{req}': {c}")
-        if c["id"] in seen:
+        if c.get("id") in seen:
             raise ConfigError(f"id de câmera duplicado: {c['id']}")
-        seen.add(c["id"])
-        cfg.cameras.append(Camera(
-            id=int(c["id"]), name=c["name"], rtsp_url=c["rtsp_url"],
-            rtsp_url_secondary=c.get("rtsp_url_secondary") or None,
-            is_active=bool(c.get("is_active", True)),
-            sensitivity=c.get("sensitivity"),
-            min_area_pct=c.get("min_area_pct"),
-            min_consecutive_frames=c.get("min_consecutive_frames"),
-            ignore_zones=_zones(c, "ignore_zones"),
-            include_zones=_zones(c, "include_zones"),
-            tripwires=_tripwires(c),
-            loiter_seconds=float(c["loiter_seconds"]) if c.get("loiter_seconds") else None,
-            loiter_zone=(_zones({"id": c["id"], "z": [c["loiter_zone"]]}, "z")[0] if c.get("loiter_zone") else []),
-            behavior_only=bool(c["behavior_only"]) if "behavior_only" in c else None,
-        ))
+        seen.add(c.get("id"))
+        cfg.cameras.append(camera_from_dict(c))
+    apply_cameras_overlay(cfg, require_private=require_private)
     if any(c.analytics for c in cfg.cameras) and not cfg.detection.person_filter:
         raise ConfigError("tripwire/loiter_seconds exigem [detection].person_filter = true")
     return cfg

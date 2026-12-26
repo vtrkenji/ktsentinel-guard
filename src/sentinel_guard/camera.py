@@ -1,11 +1,52 @@
 import re
 from dataclasses import dataclass, field
 
+MAX_CAMERAS = 16
+_CHANNEL = re.compile(r"(?i)(channel=)(\d+)")
+_STREAM = re.compile(r"(?i)(stream=)(\d+)")
+
 
 def redact_url(text: str) -> str:
     """Remove credenciais de URLs RTSP (user:pass@ e user=/password= na query)."""
     text = re.sub(r"(rtsp://)[^/@\s]+@", r"\1***@", text)
     return re.sub(r"(?i)\b(user|username|password|pwd)=[^&\s]*", r"\1=***", text)
+
+
+def url_is_redacted(url: str | None) -> bool:
+    return bool(url) and "***" in url
+
+
+def validate_rtsp_url(url: str) -> str:
+    url = (url or "").strip()
+    if (not url.lower().startswith("rtsp://") or any(c.isspace() for c in url)
+            or len(url) > 500 or url_is_redacted(url)):
+        raise ValueError("URL RTSP inválida")
+    return url
+
+
+def dvr_channel(url: str | None) -> int | None:
+    m = _CHANNEL.search(url or "")
+    return int(m.group(2)) if m else None
+
+
+def retarget_dvr_url(url: str, channel: int, stream: int | None = None) -> str:
+    """Troca o canal (e o stream, se pedido) numa URL de DVR no formato channel=/stream=."""
+    if dvr_channel(url) is None:
+        raise ValueError("a câmera modelo não tem channel= na URL; cole o RTSP completo")
+    channel = int(channel)
+    if not 1 <= channel <= 64:
+        raise ValueError("canal deve estar entre 1 e 64")
+    out = _CHANNEL.sub(rf"\g<1>{channel}", url, count=1)
+    if stream is not None and _STREAM.search(out):
+        out = _STREAM.sub(rf"\g<1>{int(stream)}", out, count=1)
+    return out
+
+
+def validate_camera_name(name: str) -> str:
+    name = " ".join(str(name or "").split())
+    if not name or len(name) > 40 or any(ord(c) < 32 for c in name):
+        raise ValueError("nome da câmera deve ter 1 a 40 caracteres")
+    return name
 
 
 @dataclass
@@ -62,4 +103,5 @@ class Camera:
             "loiterSeconds": self.loiter_seconds,
             "loiterZone": self.loiter_zone,
             "behaviorOnly": self.behavior_only,
+            "dvrChannel": dvr_channel(self.rtsp_url),
         }

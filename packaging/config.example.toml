@@ -34,6 +34,7 @@ url = "https://ntfy.sh/seu-topico-secreto"
 # Rode scripts/download_models.sh. Sem o modelo o Guard não envia push (fail-closed).
 person_filter = true
 person_confidence = 0.5
+# person_eye_url = "http://127.0.0.1:8770"   # olho YOLO em container; vazio = MobileNet local
 sensitivity = 5            # 1-10
 min_area_pct = 0.5
 min_consecutive_frames = 3
@@ -56,3 +57,13 @@ is_active = true
 # name = "portão"
 # line = [[0.5,0.0],[0.5,1.0]]
 # direction = "both"                        # both | ab | ba
+
+# Outra câmera no mesmo DVR: aba Câmeras na página do notebook (canal 2, 3, …)
+# ou acrescente outro bloco [[cameras]] com channel=2. Zonas desenham-se depois, por câmera.
+# [[cameras]]
+# id = 2
+# name = "Varanda"
+# rtsp_url = "rtsp://IP_DVR:554/user=USUARIO&password=SENHA&channel=2&stream=0.sdp"
+# rtsp_url_secondary = "rtsp://IP_DVR:554/user=USUARIO&password=SENHA&channel=2&stream=1.sdp"
+# is_active = true
+# behavior_only = false                     # avisa pessoa na área de scan

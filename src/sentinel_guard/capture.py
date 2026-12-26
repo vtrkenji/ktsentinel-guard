@@ -87,7 +87,7 @@ class CameraWorker(threading.Thread):
         if not d.person_filter:
             self.person_model = "off"
             return None
-        det, status = load_person_detector(d.person_model_dir, d.person_confidence)
+        det, status = load_person_detector(d.person_model_dir, d.person_confidence, d.person_eye_url)
         self.person_model = status
         if status != "ok":
             log.error("[%s] modelo de pessoa %s em %s; fail-closed (sem push até o modelo carregar)",

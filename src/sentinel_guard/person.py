@@ -1,5 +1,9 @@
-"""Filtro de pessoa (MobileNet-SSD, OpenCV DNN). Só é chamado quando o MOG2 já detectou movimento."""
+"""Filtro de pessoa. MobileNet-SSD local, ou o container do olho (YOLO) via HTTP."""
+import json
 import logging
+import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import cv2
@@ -87,8 +91,17 @@ def model_available(model_dir: Path) -> bool:
     return bool(model_dir) and all((Path(model_dir) / f).is_file() for f in MODEL_FILES)
 
 
-def load_person_detector(model_dir: Path | None, confidence: float = 0.5):
+def load_person_detector(model_dir: Path | None, confidence: float = 0.5, eye_url: str = ""):
     """Carrega o modelo. Devolve (detector, 'ok') ou (None, 'missing'|'error')."""
+    url = (eye_url or os.environ.get("SENTINEL_EYE_URL", "")).strip()
+    if url:
+        try:
+            det = RemotePersonDetector(url, confidence)
+            det.ping()
+            return det, "ok"
+        except Exception as e:
+            log.error("olho remoto indisponível em %s: %s", url, e)
+            return None, "error"
     if not model_available(model_dir):
         return None, "missing"
     try:
@@ -96,6 +109,47 @@ def load_person_detector(model_dir: Path | None, confidence: float = 0.5):
     except Exception as e:
         log.error("falha ao carregar modelo de pessoa: %s", e)
         return None, "error"
+
+
+class RemotePersonDetector:
+    """Mesma interface do PersonDetector; a inferência roda no container do olho."""
+
+    def __init__(self, url: str, confidence: float = 0.5):
+        self.url = url.rstrip("/")
+        self.confidence = confidence
+
+    def ping(self) -> None:
+        with urllib.request.urlopen(self.url + "/health", timeout=3) as r:
+            data = json.loads(r.read().decode())
+        if not data.get("ok"):
+            raise RuntimeError("olho sem modelo")
+
+    def _persons(self, frame: np.ndarray, confidence: float) -> list:
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return []
+        req = urllib.request.Request(
+            f"{self.url}/detect?conf={confidence:.3f}",
+            data=buf.tobytes(), method="POST",
+            headers={"Content-Type": "image/jpeg"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                data = json.loads(r.read().decode())
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            log.warning("olho remoto falhou: %s", e)
+            return []
+        boxes = []
+        for p in data.get("persons") or []:
+            boxes.append((float(p["x"]), float(p["y"]), float(p["w"]), float(p["h"])))
+        return boxes
+
+    def detect_all(self, frame: np.ndarray) -> list:
+        return self._persons(frame, self.confidence)
+
+    def detect(self, frame: np.ndarray, confidence: float | None = None):
+        boxes = self._persons(frame, self.confidence if confidence is None else confidence)
+        return boxes[0] if boxes else None
 
 
 class PersonDetector:
