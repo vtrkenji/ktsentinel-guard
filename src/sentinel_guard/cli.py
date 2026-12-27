@@ -60,6 +60,32 @@ def cmd_check_config(args):
     return 1 if problems else 0
 
 
+def cmd_notify(args):
+    from .fcm import FcmError, FcmSender, Notice, NtfySender
+    cfg = _load(args)
+    notice = Notice(body=args.body, kind="health")
+    sent = 0
+    if cfg.fcm.enabled:
+        try:
+            FcmSender(cfg.fcm).send(notice)
+            sent += 1
+        except FcmError as e:
+            print(f"ERRO FCM: {e}", file=sys.stderr)
+            return 1
+    if cfg.ntfy.enabled:
+        try:
+            NtfySender(cfg.ntfy.url).send(notice.body, cfg.fcm.title)
+            sent += 1
+        except Exception as e:
+            print(f"ERRO ntfy: {e}", file=sys.stderr)
+            return 1
+    if not sent:
+        print("ERRO: nenhum canal de notificação configurado", file=sys.stderr)
+        return 1
+    print("enviado")
+    return 0
+
+
 def cmd_test_fcm(args):
     from .fcm import FcmError, FcmSender
     cfg = _load(args)
@@ -197,6 +223,9 @@ def main(argv=None):
     t = sub.add_parser("test-fcm")
     t.add_argument("--dry-run", action="store_true", help="valida na API sem entregar")
     t.set_defaults(fn=cmd_test_fcm)
+    n = sub.add_parser("notify", help="envia um aviso de saúde ao celular")
+    n.add_argument("body")
+    n.set_defaults(fn=cmd_notify)
     tc = sub.add_parser("test-camera")
     tc.add_argument("id", type=int, nargs="?")
     tc.add_argument("--out", default="/tmp/ktsentinel-guard-test")

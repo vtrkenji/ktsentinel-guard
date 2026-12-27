@@ -44,7 +44,10 @@ Se o OpenCV já vier do sistema (Debian/Fedora tradicional), pode criar o venv c
 
 ## Comandos
 `sentinel-guard [--config PATH] <cmd>`: `run`, `check-config`, `gen-topic`, `test-fcm [--dry-run]`,
-`test-camera [id]`, `events [--since]`, `status`, `arm`, `disarm`, `list-cameras`, `test-notification`, `reload-config`.
+`notify TEXTO`, `test-camera [id]`, `events [--since]`, `status`, `arm`, `disarm`, `list-cameras`, `test-notification`, `reload-config`.
+
+Com o Guard no ar, câmera offline por 90 s ou olho de pessoa fora por 60 s manda push `kind=health`.
+Quando volta, manda outro aviso. Queda curta de stream não avisa.
 
 Validar FCM: `check-config` → `test-fcm --dry-run` (validate_only, nada é entregue) → `test-fcm` (chega no app).
 
@@ -79,7 +82,7 @@ port = 8765
 
 Gere o token com `sentinel-guard gen-token` (grava `~/.config/ktsentinel-guard/api-token`, perm 600) e envie
 `Authorization: Bearer <token>`. Rotas: `GET /v1/status` (inclui `warnings`, estado das câmeras, modelo de
-pessoa), `GET /v1/cameras`, `POST /v1/arm`, `POST /v1/disarm`, `POST /v1/test-notification`,
+pessoa, `internet` e saúde do olho), `GET /v1/cameras`, `POST /v1/arm`, `POST /v1/disarm`, `POST /v1/test-notification`,
 `GET /v1/events?limit=&since=`, `GET /v1/snapshot?id=N&kind=peak|start`, `GET /v1/preview?id=N` (um JPEG),
 `POST /v1/cameras`, `PUT /v1/cameras/{id}`, `DELETE /v1/cameras/{id}`, `PUT /v1/cameras/{id}/geometry`.
 

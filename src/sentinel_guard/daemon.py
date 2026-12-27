@@ -15,6 +15,7 @@ from .config import (
 from .capture import CameraWorker
 from .config import Config, ConfigError, load_config
 from .fcm import FcmSender, Notice, NtfySender, with_retries
+from .health import HealthMonitor, eye_healthy, internet_ok
 from .paths import socket_path
 from .person import model_available
 from .server import SocketServer
@@ -79,6 +80,10 @@ class Daemon:
         return self.cfg.data_dir / "geometry.json"
 
     def _person_model_ok(self) -> bool:
+        url = (self.cfg.detection.person_eye_url or "").strip()
+        if url:
+            # O olho remoto é o modelo. Saúde ao vivo entra no /v1/status.
+            return True
         return model_available(self.cfg.detection.person_model_dir)
 
     def _enforce_fail_closed(self) -> None:
@@ -181,6 +186,8 @@ class Daemon:
             from .api import ApiServer
             api = ApiServer(self.cfg.api, self)
             api.start()
+        health = HealthMonitor(self)
+        threading.Thread(target=health.loop, args=(self._stop,), daemon=True, name="health").start()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: self._stop.set())
         if hasattr(signal, "SIGHUP"):
@@ -204,30 +211,53 @@ class Daemon:
         with self._lock:
             r, d = self.cfg.rules, self.cfg.detection
             cams = self._camera_statuses()
-            if d.person_filter:
-                person_model = "ok" if self._person_model_ok() else "missing"
-                if any(c.get("personModel") == "error" for c in cams):
-                    person_model = "error"
-            else:
-                person_model = "off"
-            warnings = []
-            if person_model in ("missing", "error"):
-                warnings.append("modelo de pessoa ausente; nenhum aviso até instalar (download_models.sh)")
-            if r.behavior_only and not any(c.analytics for c in self.cfg.cameras if c.is_active):
-                warnings.append("só permanência/entrada ligado, mas nenhuma câmera tem tripwire ou loiter")
+            person_filter = d.person_filter
+            eye_url = (d.person_eye_url or "").strip()
+            model_dir = d.person_model_dir
+            behavior_only = r.behavior_only
+            notify = r.notify
+            fcm_on = self.cfg.fcm.enabled
+            ntfy_on = self.cfg.ntfy.enabled
+            cameras_cfg = list(self.cfg.cameras)
             watching = self.is_armed()
-            if watching and not any(c.get("state") == "online" for c in cams):
-                warnings.append("armado, porém nenhuma câmera online")
-            if r.notify and not self.cfg.fcm.enabled and not self.cfg.ntfy.enabled:
-                warnings.append("avisos ligados sem FCM/ntfy configurado")
-            return {
-                "armed": self.armed, "scheduleActive": watching,
-                "manualOverride": self.override, "inWindow": self._in_window,
-                "notify": r.notify, "requirePerson": r.require_person, "behaviorOnly": r.behavior_only,
-                "personFilter": d.person_filter, "personModel": person_model,
-                "cameras": cams, "warnings": warnings,
-                "fcmConfigured": self.cfg.fcm.enabled, "ntfyConfigured": self.cfg.ntfy.enabled,
-            }
+            armed = self.armed
+            override = self.override
+            in_window = self._in_window
+            require_person = r.require_person
+        if person_filter:
+            if eye_url:
+                person_model = "ok" if eye_healthy(eye_url) else "error"
+            else:
+                person_model = "ok" if model_available(model_dir) else "missing"
+            if any(c.get("personModel") == "error" for c in cams):
+                person_model = "error"
+        else:
+            person_model = "off"
+        warnings = []
+        if person_model == "missing":
+            warnings.append("O modelo de pessoa não está instalado. Os avisos de pessoa ficam pausados.")
+        elif person_model == "error":
+            warnings.append("O olho de pessoa está fora do ar. A confirmação de pessoa falhou.")
+        if behavior_only and not any(c.analytics for c in cameras_cfg if c.is_active):
+            warnings.append("Só permanência e entrada está ligado, mas nenhuma câmera tem linha ou tempo de permanência.")
+        if watching and not any(c.get("state") == "online" for c in cams):
+            warnings.append("A vigia está armada, mas nenhuma câmera está no ar.")
+        if notify and not fcm_on and not ntfy_on:
+            warnings.append("Os avisos estão ligados, mas o envio para o celular não está configurado.")
+        online_net = internet_ok()
+        if not online_net:
+            warnings.append("O notebook está sem internet. Os avisos não saem de casa.")
+        return {
+            "armed": armed, "scheduleActive": watching,
+            "manualOverride": override, "inWindow": in_window,
+            "notify": notify, "requirePerson": require_person, "behaviorOnly": behavior_only,
+            "personFilter": person_filter, "personModel": person_model,
+            "cameras": cams, "warnings": warnings,
+            "fcmConfigured": fcm_on, "ntfyConfigured": ntfy_on,
+            "internet": online_net,
+            "eye": "ok" if person_model == "ok" else person_model,
+            "eyeRemote": bool(eye_url),
+        }
 
     def _camera_statuses(self):
         by_id = {w.camera.id: w.status() for w in self.workers}
