@@ -72,7 +72,7 @@ def test_camera_offline_avisa_depois_da_espera_e_avisa_quando_volta():
     t[0] = 40
     notices = mon.check()
     wait_threads()
-    assert [n.body for n in notices] == ["Câmera voltou: Varanda"]
+    assert notices == []
 
 
 def test_queda_curta_nao_avisa():
@@ -108,7 +108,7 @@ def test_olho_fora_avisa_e_volta():
     t[0] = 40
     notices = mon.check()
     wait_threads()
-    assert notices[0].body == "Olho de pessoa voltou."
+    assert notices == []
 
 
 def test_internet_ok_usa_cache(monkeypatch):
@@ -143,6 +143,39 @@ def test_internet_ok_http_4xx_ainda_e_internet(monkeypatch):
     monkeypatch.setattr("sentinel_guard.health.urllib.request.urlopen", fake_open)
     monkeypatch.setattr("sentinel_guard.health._internet_cache", {"at": 0.0, "ok": None})
     assert internet_ok(now=lambda: 1.0) is True
+
+
+def test_camera_conectando_nao_avisa():
+    w = Worker(1, "Varanda 2", state="connecting")
+    mon, t, sent, _ = make([w])
+    t[0] = 11
+    mon.check()
+    t[0] = 40
+    assert mon.check() == []
+    wait_threads()
+    assert sent == []
+
+
+def test_camera_nao_repete_aviso_na_mesma_hora():
+    w = Worker(2, "Varanda", state="online")
+    mon, t, sent, _ = make([w])
+    t[0] = 11
+    mon.check()
+    w.state = "offline"
+    t[0] = 12
+    mon.check()
+    t[0] = 33
+    assert [n.body for n in mon.check()] == ["Câmera fora do ar: Varanda"]
+    w.state = "online"
+    t[0] = 40
+    mon.check()
+    w.state = "offline"
+    t[0] = 41
+    mon.check()
+    t[0] = 70
+    assert mon.check() == []
+    wait_threads()
+    assert [n.body for n in sent] == ["Câmera fora do ar: Varanda"]
 
 
 def test_notify_false_nao_envia():

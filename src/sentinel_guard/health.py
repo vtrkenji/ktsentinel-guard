@@ -14,9 +14,10 @@ from .person import model_available
 log = logging.getLogger("sentinel_guard.health")
 
 STARTUP_GRACE = 120.0
-CAMERA_DOWN_AFTER = 90.0
-EYE_DOWN_AFTER = 60.0
+CAMERA_DOWN_AFTER = 600.0
+EYE_DOWN_AFTER = 300.0
 CHECK_EVERY = 15.0
+REALERT_AFTER = 3600.0
 
 
 INTERNET_URLS = (
@@ -83,6 +84,7 @@ class HealthMonitor:
         self._started = clock()
         self._bad_since: dict[str, float] = {}
         self._alerted: set[str] = set()
+        self._last_alert: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def loop(self, stop: threading.Event) -> None:
@@ -105,11 +107,10 @@ class HealthMonitor:
         for worker in list(self.daemon.workers):
             key = f"cam:{worker.camera.id}"
             seen.add(key)
-            down = worker.state in ("offline", "connecting")
+            down = worker.state == "offline"
             notices.extend(self._observe(
                 key, down, now, self.camera_down_after,
                 down_body=f"Câmera fora do ar: {worker.camera.name}",
-                up_body=f"Câmera voltou: {worker.camera.name}",
                 camera_id=worker.camera.id,
                 camera_name=worker.camera.name,
             ))
@@ -118,7 +119,6 @@ class HealthMonitor:
             notices.extend(self._observe(
                 "eye", not self._person_ok(), now, self.eye_down_after,
                 down_body="Olho de pessoa fora do ar. Sem confirmação, o Guard não envia aviso de pessoa.",
-                up_body="Olho de pessoa voltou.",
             ))
         with self._lock:
             stale = [k for k in list(self._bad_since) + list(self._alerted) if k not in seen]
@@ -139,37 +139,37 @@ class HealthMonitor:
 
     def _observe(
         self, key: str, bad: bool, now: float, wait: float, *,
-        down_body: str, up_body: str,
+        down_body: str,
         camera_id: int | None = None, camera_name: str = "",
     ) -> list[Notice]:
         out: list[Notice] = []
         with self._lock:
             if bad:
                 self._bad_since.setdefault(key, now)
-                if key not in self._alerted and now - self._bad_since[key] >= wait:
+                last = self._last_alert.get(key)
+                cooled = last is None or now - last >= REALERT_AFTER
+                if key not in self._alerted and cooled and now - self._bad_since[key] >= wait:
                     self._alerted.add(key)
+                    self._last_alert[key] = now
                     out.append(Notice(
                         body=down_body, kind="health",
                         camera_id=camera_id, camera_name=camera_name))
             else:
-                was_alerted = key in self._alerted
                 self._bad_since.pop(key, None)
                 self._alerted.discard(key)
-                if was_alerted:
-                    out.append(Notice(
-                        body=up_body, kind="health",
-                        camera_id=camera_id, camera_name=camera_name))
         return out
 
     def _clear(self, key: str) -> None:
         with self._lock:
             self._bad_since.pop(key, None)
             self._alerted.discard(key)
+            self._last_alert.pop(key, None)
 
     def _reset_all(self) -> None:
         with self._lock:
             self._bad_since.clear()
             self._alerted.clear()
+            self._last_alert.clear()
 
     def _send(self, notice: Notice) -> None:
         notifiers = getattr(self.daemon, "_notifier_list", None) or []
